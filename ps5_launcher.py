@@ -8,6 +8,7 @@ import collections
 import urllib.request, urllib.parse, urllib.error, http.cookiejar
 from ctypes import wintypes
 from dataclasses import dataclass
+from astro_launch_tracking import ProcessHandoff, runtime_for_launch, running_image_pids, terminate_images
 try:
     sys.setswitchinterval(0.0005)
 except Exception:
@@ -32867,7 +32868,7 @@ def _is_helper_process_pid(pid: int) -> bool:
     overlay_pid = getattr(overlay_proc, 'pid', None) if overlay_proc is not None else None
     return bool(overlay_pid) and pid == overlay_pid
 
-def _find_fullscreen_window_for_exe(exe_basename: str, match_out: dict=None, min_start_time: float=None) -> bool:
+def _find_fullscreen_window_for_exe(exe_basename: str, match_out: dict=None, min_start_time: float=None, target_pid: int=None) -> bool:
     target = (exe_basename or '').lower()
     result = {'named': False, 'fallback': False, 'name': None, 'pid': None}
 
@@ -32876,6 +32877,8 @@ def _find_fullscreen_window_for_exe(exe_basename: str, match_out: dict=None, min
             return True
         pid = wintypes.DWORD(0)
         _USER32_DLL.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if target_pid is not None and pid.value != target_pid:
+            return True
         if _is_helper_process_pid(pid.value):
             return True
         rect = _RECT()
@@ -32896,6 +32899,8 @@ def _find_fullscreen_window_for_exe(exe_basename: str, match_out: dict=None, min
             result['named'] = True
             result['name'], result['pid'] = (base, pid.value)
             return False
+        if target_pid is not None:
+            return True
         if base and base not in _SHELL_PROCESS_NAMES and (not _is_lossless_scaling_image_name(base)):
             if min_start_time is not None:
                 started = _process_start_time(pid.value)
@@ -32913,7 +32918,7 @@ def _find_fullscreen_window_for_exe(exe_basename: str, match_out: dict=None, min
         match_out['pid'] = result['pid']
     return result['named'] or result['fallback']
 
-def _find_any_visible_window_for_exe(exe_basename: str, match_out: dict=None) -> bool:
+def _find_any_visible_window_for_exe(exe_basename: str, match_out: dict=None, target_pid: int=None) -> bool:
     """Like _find_fullscreen_window_for_exe, but does NOT require the window
     to cover the whole monitor. Some games (e.g. Unity titles) show a small
     windowed settings/config dialog -- resolution, graphics quality, monitor
@@ -32929,6 +32934,8 @@ def _find_any_visible_window_for_exe(exe_basename: str, match_out: dict=None) ->
             return True
         pid = wintypes.DWORD(0)
         _USER32_DLL.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if target_pid is not None and pid.value != target_pid:
+            return True
         if _is_helper_process_pid(pid.value):
             return True
         name = _process_image_name(pid.value)
@@ -32953,7 +32960,7 @@ _SW_MINIMIZE = 6
 _SW_RESTORE = 9
 
 
-def _find_window_hwnd_for_exe(exe_basename: str):
+def _find_window_hwnd_for_exe(exe_basename: str, target_pid: int=None):
     """Returns the HWND of the first visible top-level window belonging
     to a process named exe_basename, or None. Used by the PS/Home
     minimize-to-launcher toggle to find the running game's window so it
@@ -32968,6 +32975,8 @@ def _find_window_hwnd_for_exe(exe_basename: str):
             return True
         pid = wintypes.DWORD(0)
         _USER32_DLL.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if target_pid is not None and pid.value != target_pid:
+            return True
         if _is_helper_process_pid(pid.value):
             return True
         name = _process_image_name(pid.value)
@@ -33027,7 +33036,7 @@ def _win32_force_foreground(hwnd) -> bool:
                 pass
 
 
-def _force_game_to_front(exe_basename: str, maximize: bool=True) -> bool:
+def _force_game_to_front(exe_basename: str, maximize: bool=True, target_pid: int=None) -> bool:
     """Forces the running game's window to the absolute front (and
     maximized, by default) even over the launcher and a topmost FPS
     overlay window. Nothing in the launch-handoff path used to do this at
@@ -33038,7 +33047,7 @@ def _force_game_to_front(exe_basename: str, maximize: bool=True) -> bool:
     holding foreground/topmost. See _win32_force_foreground()."""
     if os.name != 'nt':
         return False
-    hwnd = _find_window_hwnd_for_exe(exe_basename)
+    hwnd = _find_window_hwnd_for_exe(exe_basename, target_pid=target_pid)
     if not hwnd:
         return False
     try:
@@ -33048,10 +33057,10 @@ def _force_game_to_front(exe_basename: str, maximize: bool=True) -> bool:
     return _win32_force_foreground(hwnd)
 
 
-def _minimize_window_for_exe(exe_basename: str) -> bool:
+def _minimize_window_for_exe(exe_basename: str, target_pid: int=None) -> bool:
     if os.name != 'nt':
         return False
-    hwnd = _find_window_hwnd_for_exe(exe_basename)
+    hwnd = _find_window_hwnd_for_exe(exe_basename, target_pid=target_pid)
     if not hwnd:
         return False
     try:
@@ -35070,6 +35079,8 @@ class PS5Launcher(QMainWindow):
         self._restore_pending = False
         self._game_alive_poll_timer = None
         self._launch_watch_exe = ''
+        self._launch_handoff = None
+        self._launch_handoff_window_pid = None
         self._launch_window_seen = False
         self._launch_proc_exited = False
         self._launch_proc_exit_time = None
@@ -38925,7 +38936,8 @@ class PS5Launcher(QMainWindow):
             running_title = str(running_app.get('title', 'The current game')) if isinstance(running_app, dict) else 'The current game'
             if not _GlassMessageDialog.question(self, 'Game Running', f'{running_title} is still running in the background. Close it and launch this game?'):
                 return
-            self._close_minimized_game_for_relaunch()
+            if self._close_minimized_game_for_relaunch() is False:
+                return
         if not _auto_relaunch and (getattr(self, '_game_running', False) or getattr(self, '_launch_in_progress', False)):
             return
         if not _auto_relaunch:
@@ -38987,6 +38999,20 @@ class PS5Launcher(QMainWindow):
                 _template = _format_emulator_args(_template, _game_argument)
                 _emulator_args = shlex.split(_template, posix=False)
                 exe = _emulator_path
+            # GTA-VI is a bootstrapper, not the process that owns the game window.
+            # Resolve the known installation layout without changing how it is launched.
+            _handoff_entry = exe
+            if os.path.splitext(exe)[1].lower() == '.lnk':
+                _target, _args, _wd = _resolve_lnk(exe)
+                if _target and os.path.isfile(_target):
+                    _handoff_entry = _target
+            _runtime_target = runtime_for_launch(_handoff_entry)
+            if _runtime_target:
+                existing = running_image_pids((_handoff_entry, _runtime_target))
+                if existing is None or any(existing.values()):
+                    self._launch_in_progress = False
+                    _GlassMessageDialog.warning(self, 'Game Running', 'VI is already running or its process status could not be verified. Close it before starting another instance.')
+                    return
             _active_conflicts = _content_conflicts(app)
             if _active_conflicts:
                 preview = []
@@ -39025,8 +39051,8 @@ class PS5Launcher(QMainWindow):
                 # branch runs below, so we fall back to whatever `exe` is here
                 # (matches this function's pre-existing behavior for that
                 # case).
-                _ls_target_exe = exe
-                if os.path.splitext(exe)[1].lower() == '.lnk':
+                _ls_target_exe = _runtime_target or exe
+                if not _runtime_target and os.path.splitext(exe)[1].lower() == '.lnk':
                     try:
                         _resolved_target, _resolved_args, _resolved_wd = _resolve_lnk(exe)
                         if _resolved_target and os.path.exists(_resolved_target):
@@ -39040,7 +39066,8 @@ class PS5Launcher(QMainWindow):
                     # Scaling as soon as the game process is gone -- a safety
                     # net on top of the launcher's own window-based exit
                     # detection, so LS can never outlive the game session.
-                    _arm_lossless_scaling_watchdog(os.path.basename(_ls_target_exe), None)
+                    if not _runtime_target:
+                        _arm_lossless_scaling_watchdog(os.path.basename(_ls_target_exe), None)
                 # Give LS a beat to finish coming up (window created, capture
                 # pipeline initialized) before the game starts, while still
                 # keeping the UI responsive.
@@ -39219,6 +39246,13 @@ class PS5Launcher(QMainWindow):
                 _err_detail += f'\nShortcut (.lnk): {exe}'
             _GlassMessageDialog.warning(self, 'Launch Error', _err_detail)
             return
+        handoff = ProcessHandoff(_handoff_entry, _runtime_target) if _runtime_target else None
+        self._launch_handoff = handoff
+        self._launch_handoff_window_pid = None
+        if handoff:
+            watch_exe = handoff.runtime_path
+            # The root Popen handle belongs to the starter only.
+            self._launch_direct_process = False
         self._stop_gamepad_for_game()
         self._launch_with_fps = with_fps
         if with_fps:
@@ -39292,6 +39326,14 @@ class PS5Launcher(QMainWindow):
         self._active_play_session = {'app': app, 'started_at': launch_time, 'last_alive_at': launch_time if self._launch_direct_process else None, 'seen_alive': bool(self._launch_direct_process), 'closed': False, 'after_exit_done': False, 'elapsed_seconds': 0}
 
         def _watch():
+            if handoff:
+                # The UI's path-aware poller owns this session. A starter exit
+                # is neither a game exit nor an instruction to start it again.
+                try:
+                    proc.wait()
+                except Exception:
+                    pass
+                return
             try:
                 ended_at = time.time()
                 return_code = proc.wait()
@@ -39471,6 +39513,9 @@ class PS5Launcher(QMainWindow):
         if not getattr(self, '_launch_overlay', None):
             self._fs_poll_timer.stop()
             return
+        if getattr(self, '_launch_handoff', None):
+            self._poll_handoff_launch(wait_for_window=True)
+            return
         if not self._launch_direct_process:
             # For shell/.lnk launches, proc.wait() already returned the
             # instant ShellExecute handed off, so it can't tell us
@@ -39569,7 +39614,51 @@ class PS5Launcher(QMainWindow):
             # will find and force it, same as the normal handoff path.
             self._force_game_foreground_retries(0)
 
+    def _poll_handoff_launch(self, wait_for_window=False):
+        handoff = self._launch_handoff
+        if not self._restore_pending or handoff is None:
+            return
+        status = handoff.poll()
+        pid = handoff.runtime_pid
+        if pid != self._launch_real_pid:
+            self._windowed_seen_streak = 0
+        self._launch_real_pid = pid
+        if status == 'ended':
+            if not handoff.runtime_seen:
+                self._show_slide_toast('Launch ended', 'VI did not start its game engine.', hold_ms=4000)
+            self._restore_after_game()
+            return
+        if status == 'running':
+            self._launch_seen_alive_once = True
+            self._game_gone_streak = 0
+            self._note_play_session_alive(app=self._launch_app_obj, when=time.time())
+            if isinstance(self._active_process_record, dict):
+                self._active_process_record.update(path=handoff.runtime_path, pid=pid)
+            if pid != self._launch_handoff_window_pid and not getattr(self, '_game_minimized_to_launcher', False):
+                match = {}
+                fullscreen = _find_fullscreen_window_for_exe(self._launch_watch_exe, match, target_pid=pid)
+                if fullscreen:
+                    ready = True
+                else:
+                    visible = _find_any_visible_window_for_exe(self._launch_watch_exe, match, target_pid=pid)
+                    self._windowed_seen_streak = self._windowed_seen_streak + 1 if visible else 0
+                    ready = self._windowed_seen_streak >= 2
+                if ready:
+                    self._launch_handoff_window_pid = pid
+                    if wait_for_window:
+                        self._handle_launch_handoff(self._launch_watch_exe, pid)
+                    else:
+                        self._launch_window_seen = True
+                        self._force_game_foreground_retries(0)
+                    return
+        # A first shader preparation may take longer than the splash timeout.
+        # Remove the loading overlay without ending the active launch session.
+        if wait_for_window and time.time() - self._launch_started > self._LAUNCH_FULLSCREEN_TIMEOUT_SEC:
+            self._hide_launch_overlay()
+
     def _should_auto_relaunch(self) -> bool:
+        if getattr(self, '_launch_handoff', None):
+            return False
         if getattr(self, '_launch_overlay', None) is None:
             return False
         if getattr(self, '_launch_app_obj', None) is None:
@@ -39633,7 +39722,11 @@ class PS5Launcher(QMainWindow):
             if getattr(self, '_game_minimized_to_launcher', False):
                 return
             try:
-                _force_game_to_front(self._launch_watch_exe, maximize=True)
+                if getattr(self, '_launch_handoff', None):
+                    if self._launch_real_pid:
+                        _force_game_to_front(self._launch_watch_exe, maximize=True, target_pid=self._launch_real_pid)
+                else:
+                    _force_game_to_front(self._launch_watch_exe, maximize=True)
             except Exception:
                 pass
             self._force_game_foreground_retries(idx + 1)
@@ -39679,6 +39772,9 @@ class PS5Launcher(QMainWindow):
             self._start_trainer_close_watchdog()
 
     def _start_trainer_close_watchdog(self):
+
+        if getattr(self, '_launch_handoff', None):
+            return  # the handoff session owns trainer cleanup, including engine restarts
 
         def _watch():
             pid = None
@@ -39733,6 +39829,9 @@ class PS5Launcher(QMainWindow):
         very much alive, which was closing games out from under the user."""
         if not self._restore_pending:
             self._game_alive_poll_timer.stop()
+            return
+        if getattr(self, '_launch_handoff', None):
+            self._poll_handoff_launch()
             return
         try:
             alive = _process_running_by_name(self._launch_watch_exe)
@@ -39793,6 +39892,11 @@ class PS5Launcher(QMainWindow):
         if not self._restore_pending:
             return
         self._restore_pending = False
+        if getattr(self, '_launch_handoff', None):
+            self._launch_handoff = None
+            self._launch_handoff_window_pid = None
+            # The starter's exit code was not the engine's exit code.
+            self._active_process_record = None
         if self._game_job_handle:
             _close_process_tree_job(self._game_job_handle)
             self._game_job_handle = None
@@ -42914,7 +43018,10 @@ class PS5Launcher(QMainWindow):
         if isinstance(record, dict):
             title = str(record.get('title', '') or '')
         ok = True
-        if exe_name:
+        handoff = getattr(self, '_launch_handoff', None)
+        if handoff:
+            ok = terminate_images((handoff.entry_path, handoff.runtime_path))
+        elif exe_name:
             try:
                 # allow_elevation_prompt=False: a game is fullscreen-exclusive
                 # here, so a UAC prompt from the 'runas' escalation step would
@@ -43019,7 +43126,10 @@ class PS5Launcher(QMainWindow):
         if getattr(self, '_game_minimized_to_launcher', False):
             return
         exe_name = str(getattr(self, '_launch_watch_exe', '') or '')
-        if exe_name:
+        if getattr(self, '_launch_handoff', None):
+            if self._launch_real_pid:
+                _minimize_window_for_exe(exe_name, target_pid=self._launch_real_pid)
+        elif exe_name:
             _minimize_window_for_exe(exe_name)
         _set_game_input_paused(True)
         self._game_minimized_to_launcher = True
@@ -43104,6 +43214,13 @@ class PS5Launcher(QMainWindow):
         """Force-closes a game that's currently minimized-to-launcher so a
         different game can be launched in its place. Called only after the
         user has confirmed via the Yes/No dialog in _launch()."""
+        handoff = getattr(self, '_launch_handoff', None)
+        if handoff:
+            if not terminate_images((handoff.entry_path, handoff.runtime_path)):
+                _GlassMessageDialog.warning(self, 'Close Failed', 'VI is still running. Close it before launching another game.')
+                return False
+            self._restore_after_game()
+            return True
         try:
             self._ctrl_mgr.stop_for_game()
         except Exception:
