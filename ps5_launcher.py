@@ -9,6 +9,7 @@ import urllib.request, urllib.parse, urllib.error, http.cookiejar
 from ctypes import wintypes
 from dataclasses import dataclass
 from astro_launch_tracking import ProcessHandoff, runtime_for_launch, running_image_pids, terminate_images
+from astro_music_catalog import MusicCatalog, title_key as _music_title_key, wav_duration as _music_wav_duration, https_url as _music_https_url
 try:
     sys.setswitchinterval(0.0005)
 except Exception:
@@ -2229,6 +2230,17 @@ MAX_ICON_WORKERS = 3
 TILE_CACHE_DIR = _managed_dir('tiles_cache')
 MAX_TILE_WORKERS = 4
 AUDIO_CACHE_DIR = _managed_dir('audio_themes_cache')
+_MUSIC_CATALOG = None
+_MUSIC_CATALOG_LOCK = threading.Lock()
+
+def _music_catalog():
+    global _MUSIC_CATALOG
+    if _MUSIC_CATALOG is None:
+        with _MUSIC_CATALOG_LOCK:
+            if _MUSIC_CATALOG is None:
+                _MUSIC_CATALOG = MusicCatalog(_managed_dir('music_catalog'))
+    return _MUSIC_CATALOG
+
 MAX_AUDIO_WORKERS = 2
 AUDIO_MAX_BYTES = 64 * 1024 * 1024
 AUDIO_MAX_SECONDS = 300
@@ -2271,6 +2283,9 @@ def _ytdlp_autoupdate_if_stale():
     anything.
     """
     global _yt_dlp, _YTDLP_BOOTSTRAP_ERROR
+    # A frozen executable is not a Python interpreter. Ship its downloader in the build.
+    if getattr(sys, 'frozen', False):
+        return
     if time.time() - _ytdlp_last_update_check() < _YTDLP_UPDATE_CHECK_INTERVAL:
         return
     with _YTDLP_BOOTSTRAP_LOCK:
@@ -2308,8 +2323,10 @@ def _ensure_ytdlp_available():
             _yt_dlp = importlib.import_module('yt_dlp')
             _ytdlp_record_update_check()
             return _yt_dlp
-        except Exception:
-            pass
+        except Exception as exc:
+            if getattr(sys, 'frozen', False):
+                _YTDLP_BOOTSTRAP_ERROR = f'The bundled YouTube downloader could not load: {exc}. Install a complete Astro release.'
+                return None
         package_dir = _managed_dir('python_packages')
         os.makedirs(package_dir, exist_ok=True)
         command = [sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', '--target', package_dir, 'yt-dlp>=2026.7.4']
@@ -2346,8 +2363,10 @@ def _ensure_pyav_available():
         try:
             _audio_av = importlib.import_module('av')
             return _audio_av
-        except Exception:
-            pass
+        except Exception as exc:
+            if getattr(sys, 'frozen', False):
+                _AUDIO_AV_BOOTSTRAP_ERROR = f'The bundled audio decoder could not load: {exc}. Install a complete Astro release.'
+                return None
         package_dir = _managed_dir('python_packages')
         os.makedirs(package_dir, exist_ok=True)
         try:
@@ -9450,7 +9469,7 @@ class EditMenu(QDialog):
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet('background:rgba(255,255,255,18); border:none; max-height:1px; margin:4px 0;')
         fl.addWidget(sep)
-        for label, action_id in [('Run With Trainer', 'run_with_trainer'), ('Run With', 'run_with'), ('Rename', 'rename'), ('Change Icon', 'change_icon'), ('Download Icon', 'download_icon'), ('Change Background', 'change_background'), ('Download BG', 'auto_background'), ('Change Name Logo', 'change_name_logo'), ('Download Name Logo', 'download_name_logo'), ('Auto YouTube Audio', 'download_youtube_audio_theme'), ('Change Game Run', 'change_game_run'), ('Path', 'open_file_location'), ('Move to Folder', 'move_to_folder'), ('Controller Profile', 'controller_profile'), ('Safe Mode', 'safe_mode'), ('Save Backup', 'save_backup'), ('Delete Game', 'delete')]:
+        for label, action_id in [('Run With Trainer', 'run_with_trainer'), ('Run With', 'run_with'), ('Rename', 'rename'), ('Change Icon', 'change_icon'), ('Download Icon', 'download_icon'), ('Change Background', 'change_background'), ('Download BG', 'auto_background'), ('Change Name Logo', 'change_name_logo'), ('Download Name Logo', 'download_name_logo'), ('Game Music Catalog', 'download_youtube_audio_theme'), ('Change Game Run', 'change_game_run'), ('Path', 'open_file_location'), ('Move to Folder', 'move_to_folder'), ('Controller Profile', 'controller_profile'), ('Safe Mode', 'safe_mode'), ('Save Backup', 'save_backup'), ('Delete Game', 'delete')]:
             btn = QPushButton(label)
             btn.setObjectName(f'edit_action_{action_id}')
             btn.setFixedHeight(40)
@@ -23326,7 +23345,7 @@ class _WidgetOutsideClickFilter(QObject):
         return False
 
 class _ContextPopup(QWidget):
-    _SUBMENUS = {'download': [('Icon', 'icon_download'), ('BG', 'auto_bg'), ('Name Logo', 'name_logo_download'), ('Auto YouTube Audio', 'youtube_audio_download')], 'change': [('Name', 'rename'), ('Icon', 'icon'), ('Background', 'background'), ('Name Logo', 'name_logo'), ('Audio Theme', 'audio_theme'), ('Audio from File', 'audio_file'), ('Trim', 'audio_trim'), ('Game Run', 'game_run'), ('Run With', 'run_with')]}
+    _SUBMENUS = {'download': [('Icon', 'icon_download'), ('BG', 'auto_bg'), ('Name Logo', 'name_logo_download'), ('Game Music Catalog', 'youtube_audio_download')], 'change': [('Name', 'rename'), ('Icon', 'icon'), ('Background', 'background'), ('Name Logo', 'name_logo'), ('Audio Theme', 'audio_theme'), ('Audio from File', 'audio_file'), ('Trim', 'audio_trim'), ('Game Run', 'game_run'), ('Run With', 'run_with')]}
     _SUBMENU_ARROW = '  ▸'
     run_with_trainer_requested = pyqtSignal()
     run_with_requested = pyqtSignal()
@@ -35218,7 +35237,10 @@ class PS5Launcher(QMainWindow):
         self._app_bg_rotate_timer.timeout.connect(self._maybe_rotate_app_background)
         self._app_bg_rotate_timer.start(_APP_BG_ROTATE_CHECK_INTERVAL_MS)
         QTimer.singleShot(9000, self._maybe_rotate_app_background)
-        QTimer.singleShot(22000, self._auto_fill_missing_youtube_audio)
+        QTimer.singleShot(1500, self._auto_fill_missing_youtube_audio)
+        self._music_catalog_timer = QTimer(self)
+        self._music_catalog_timer.timeout.connect(self._auto_fill_missing_youtube_audio)
+        self._music_catalog_timer.start(15 * 60 * 1000)
         self._fps_overlay_hotkey_pressed.connect(self._toggle_fps_overlay_from_hotkey)
         self._fps_overlay_hotkey = _GlobalShiftFHotkey(self._fps_overlay_hotkey_pressed.emit)
         self._fps_overlay_hotkey.start()
@@ -40246,23 +40268,7 @@ class PS5Launcher(QMainWindow):
         elif action == 'download_name_logo':
             self._queue_auto_logo(app, force=True)
         elif action == 'download_youtube_audio_theme':
-            def _yt_audio_after_search(ok, app=app):
-                if ok:
-                    return
-                ref = self
-                existing_pin = str(app.get('youtube_audio_pinned_url') or '').strip()
-                title_disp = app.get('title', '') or app.get('name', '')
-                url, ok2 = QInputDialog.getText(ref, 'YouTube Audio Theme', f'No matching YouTube audio was found for «{title_disp}».\nYouTube video URL:', text=existing_pin)
-                url = (url or '').strip()
-                if ok2 and url:
-                    if not _youtube_url_is_supported(url):
-                        _GlassMessageDialog.warning(ref, 'YouTube Audio Theme', 'That does not look like a valid YouTube video URL.')
-                    else:
-                        app['youtube_audio_pinned_url'] = url
-                        app['youtube_audio_pin_source'] = 'manual'
-                        ref._save_data()
-                        ref._queue_youtube_audio_theme(app, manual_url=url)
-            self._queue_youtube_audio_theme(app, done_cb=_yt_audio_after_search, suppress_failure_dialog=True)
+            self._open_music_catalog(app)
         elif action == 'bg_from_store':
             dlg = StorePickerDialog(app.get('title', ''), self)
             dlg.store_selected.connect(lambda store, a=app: self._queue_auto_background_store(a, store))
@@ -41707,52 +41713,238 @@ class PS5Launcher(QMainWindow):
         threading.Thread(target=_worker, daemon=True, name='YouTubeAudioThemeDownload').start()
 
     def _auto_audio_path_is_valid(self, app, title: str) -> bool:
-        dest_path = _audio_dest_path(app, title)
-        configured = str(app.get('audio_theme') or '').strip()
-        path = configured or dest_path
-        if not path or not os.path.exists(path):
-            return False
-        if os.path.abspath(path) == os.path.abspath(dest_path):
-            return _audio_file_matches_title(dest_path, title)
-        try:
-            if os.path.getsize(path) > AUDIO_MAX_BYTES:
-                return False
-            with open(path, 'rb') as stream:
-                return bool(_decode_audio_to_wav(stream.read(), path))
-        except Exception:
-            return False
-
-    def _audio_auto_queue_next(self):
-        if not getattr(self, '_audio_auto_queue_active', False):
-            return
-        pending = getattr(self, '_audio_auto_queue', [])
-        if not pending:
-            self._audio_auto_queue_active = False
-            return
-        app = pending.pop(0)
-        title = (app.get('title') or app.get('name') or '').strip()
-        if not title:
-            QTimer.singleShot(0, self._audio_auto_queue_next)
-            return
-        self._queue_youtube_audio_theme(app, auto_apply=True, done_cb=lambda _ok: QTimer.singleShot(250, self._audio_auto_queue_next))
+        # Do not decode every song on the Qt thread. The indexer validates WAV
+        # files and recovers a missing association on its worker.
+        path = str(app.get('audio_theme') or '').strip() or _audio_dest_path(app, title)
+        return bool(path and _audio_file_matches_title(path, title))
 
     def _auto_fill_missing_youtube_audio(self):
-        if getattr(self, '_audio_auto_queue_active', False):
+        # Keep the existing startup hook, but never search YouTube during
+        # library navigation or automatically download arbitrary search results.
+        self._schedule_music_catalog()
+
+    def _schedule_music_catalog(self, apps=None, refresh=False, manual=False):
+        if getattr(self, '_shutting_down', False):
             return
-        pending = []
-        for app in self.data.get('apps', []):
-            title = (app.get('title') or app.get('name') or '').strip()
-            if not title or self._auto_audio_path_is_valid(app, title):
-                continue
-            dest_path = _audio_dest_path(app, title)
-            if dest_path in self._audio_theme_inflight:
-                continue
-            pending.append(app)
-        if not pending:
+        if getattr(self, '_music_catalog_busy', False):
+            if manual:
+                self._show_slide_toast('Music Catalog', 'A catalog operation is already in progress.', hold_ms=2500)
             return
-        self._audio_auto_queue = pending
-        self._audio_auto_queue_active = True
-        self._audio_auto_queue_next()
+        if not manual and (getattr(self, '_game_running', False) or
+                           not self.data.get('settings', {}).get('audio_theme_enabled', True)):
+            return
+        self._music_catalog_busy = True
+        items = []
+        for app in list(self.data.get('apps', []) if apps is None else apps):
+            title = str(app.get('title') or app.get('name') or '').strip()
+            if not title:
+                continue
+            dest = _audio_dest_path(app, title)
+            if dest in self._audio_theme_inflight:
+                continue
+            items.append((app, title, str(app.get('audio_theme') or ''), dest,
+                          str(app.get('youtube_audio_pinned_url') or ''),
+                          tuple(app.get('audio_theme_rejected_hashes') or ()),
+                          tuple(app.get('audio_theme_rejected_video_ids') or ())))
+        self_ref = weakref.ref(self)
+
+        def publish(results):
+            ref = self_ref()
+            if ref is None or getattr(ref, '_shutting_down', False):
+                return
+            changed = False
+            for app, title, previous, dest, path in results:
+                if not any(a is app for a in ref.data.get('apps', [])):
+                    continue
+                if _music_title_key(app.get('title') or app.get('name')) != _music_title_key(title):
+                    continue
+                if str(app.get('audio_theme') or '') != previous or dest in ref._audio_theme_inflight:
+                    continue
+                if not _audio_file_matches_title(path, title):
+                    continue
+                app['audio_theme'] = path
+                changed = True
+            if changed:
+                ref._save_data()
+                if not getattr(ref, '_game_running', False):
+                    ref._post_edit()
+
+        def complete(stats, error, found_count):
+            ref = self_ref()
+            if ref is None:
+                return
+            ref._music_catalog_busy = False
+            if getattr(ref, '_shutting_down', False):
+                return
+            if manual:
+                if error:
+                    ref._show_slide_toast('Music Catalog', error, hold_ms=5000)
+                elif refresh:
+                    ref._show_slide_toast('Music Catalog', f"{stats['games']:,} games indexed. Data from OSTDB (ostdb.net).", hold_ms=5000)
+                elif found_count:
+                    ref._show_slide_toast('Music Catalog', 'Local audio is ready.', hold_ms=3000)
+                else:
+                    ref._show_slide_toast('Music Catalog', 'No verified downloadable menu track. Open an official link or import your audio file.', hold_ms=5000)
+
+        def worker():
+            stats, error, count = {}, '', 0
+            try:
+                catalog = _music_catalog()
+                catalog.index_local(AUDIO_CACHE_DIR)
+                remaining = []
+                recovered = []
+                for item in items:
+                    app, title, previous, dest, pin, rejected, rejected_ids = item
+                    # Keep user-selected files unchanged. Only repair missing
+                    # associations or missing files; do not replace a theme.
+                    if previous and os.path.isfile(previous):
+                        count += int(bool(_audio_file_matches_title(previous, title)))
+                        continue
+                    cached = catalog.cached(title, pin, rejected, rejected_ids)
+                    if cached and _audio_file_matches_title(cached['path'], title):
+                        recovered.append((app, title, previous, dest, cached['path']))
+                    else:
+                        remaining.append(item)
+                if recovered:
+                    count += len(recovered)
+                    _UI_INVOKER.invoke(lambda rows=recovered: publish(rows))
+                for app, title, previous, dest, pin, rejected, rejected_ids in remaining:
+                    # An explicit user pin takes precedence; don't silently
+                    # replace it with a different version or album recording.
+                    tracks = catalog.tracks(title)
+                    if pin or len(tracks) != 1:
+                        continue
+                    try:
+                        path = catalog.prepare_track(tracks[0], title, AUDIO_CACHE_DIR, _decode_audio_to_wav,
+                                                     force=manual, rejected_hashes=rejected)
+                        count += 1
+                        _UI_INVOKER.invoke(lambda rows=[(app,title,previous,dest,path)]: publish(rows))
+                    except Exception as exc:
+                        error = str(exc)[:240]
+                # Catalog refresh happens after playable cached tracks have
+                # been recovered. The existing snapshot remains usable offline.
+                if refresh:
+                    catalog.set_meta('enabled', '1')
+                try:
+                    stats = catalog.refresh(force=refresh)
+                except Exception as exc:
+                    stats = catalog.stats()
+                    error = f'Catalog update failed; previous index kept. {exc}'[:350]
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {exc}'[:350]
+            finally:
+                if error:
+                    try:
+                        with open(_asset_search_log_path(), 'a', encoding='utf-8') as log:
+                            log.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] music catalog: {error}\n")
+                    except OSError:
+                        pass
+                _UI_INVOKER.invoke(lambda: complete(stats, error, count))
+        threading.Thread(target=worker, daemon=True, name='GameMusicCatalog').start()
+
+    def _open_music_catalog(self, app):
+        from PyQt6.QtWidgets import QTextBrowser
+        title = str(app.get('title') or app.get('name') or '').strip()
+        if not title:
+            return
+        try:
+            catalog = _music_catalog()
+            records = catalog.lookup(title)
+            stats = catalog.stats()
+            tracks = catalog.tracks(title)
+            references = catalog.official_references(title)
+        except Exception as exc:
+            _GlassMessageDialog.warning(self, 'Music Catalog', str(exc))
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Game Music Catalog')
+        dlg.resize(720, 520)
+        layout = QVBoxLayout(dlg)
+        browser = QTextBrowser(dlg)
+        browser.setOpenExternalLinks(True)
+        esc = html_lib.escape
+        def link(url, label):
+            return f'<a href="{esc(url, quote=True)}">{esc(label)}</a>' if _music_https_url(url) else esc(label)
+        sections = [f'<h2>{esc(title)}</h2>',
+                    f'<p>{stats["games"]:,} game records; {stats["with_albums"]:,} with official album links. '
+                    f'{link("https://ostdb.net", "Data from OSTDB (ostdb.net)")}. '
+                    'External catalog: CC BY-NC-SA 4.0, non-commercial use only.</p>',
+                    '<p>Album references are not audio downloads. Only checksum-verified, authorized menu files '
+                    'and your existing local themes can be prepared for offline playback.</p>']
+        path = str(app.get('audio_theme') or '')
+        if path and os.path.isfile(path):
+            sections.append('<p><b>Local audio:</b> available (your saved theme).</p>')
+        if tracks:
+            sections.append('<h3>Downloadable menu sources</h3>')
+            for track in tracks:
+                sections.append(f'<p><b>{esc(track["name"])}</b> — {esc(track["credit"])}; '
+                                f'{link(track["license_url"],track["license"])}; {link(track["source"],"Source and menu identification")}</p>')
+        for ref in references:
+            sections.append(f'<p><b>{esc(ref["kind"])}:</b> {link(ref["url"],ref["name"])}</p>')
+        for record in records:
+            sections.append(f'<h3>{esc(record["title"])} (IGDB {record["igdb_id"]})</h3>')
+            for album in record["albums"]:
+                sections.append('<p>'+esc(album["name"])+' — '+ ' | '.join(
+                    link(album[k],label) for k,label in (('spotify_url','Spotify'),('apple_music_url','Apple Music'),('album_link_url','Official album links'))
+                    if album.get(k))+'</p>')
+        if not tracks and not any(record["albums"] for record in records) and not references:
+            sections.append('<p>No verified source is registered for this title. The catalog will not substitute an unrelated song.</p>')
+        browser.setHtml(''.join(sections))
+        layout.addWidget(browser)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        def button(label, fn):
+            b = QPushButton(label, dlg)
+            b.clicked.connect(fn)
+            actions.addWidget(b)
+        def prepare():
+            dlg.accept()
+            self._schedule_music_catalog([app], manual=True)
+        def import_file():
+            dlg.accept()
+            self._choose_audio_theme_file(app)
+        def refresh():
+            if not _GlassMessageDialog.question(self, 'Refresh Music Catalog',
+                    'Download the OSTDB catalog for non-commercial use? Data from https://ostdb.net (CC BY-NC-SA 4.0). '
+                    'The first snapshot is large and updates run weekly in the background.'):
+                return
+            dlg.accept()
+            self._schedule_music_catalog([], refresh=True, manual=True)
+        def import_manifest():
+            path, _ = QFileDialog.getOpenFileName(self, 'Import authorized menu sources', '', 'JSON manifest (*.json)')
+            if not path:
+                return
+            try:
+                if os.path.getsize(path) > 4 * 1024 * 1024:
+                    raise ValueError('Manifest too large')
+                if not _GlassMessageDialog.question(self, 'Authorized Sources',
+                        'Import only menu audio sources you have permission to download and cache. Continue?'):
+                    return
+                with open(path, 'r', encoding='utf-8-sig') as source:
+                    catalog.import_tracks(json.load(source))
+                dlg.accept()
+                self._schedule_music_catalog([app], manual=True)
+            except Exception as exc:
+                _GlassMessageDialog.warning(self, 'Music Catalog', str(exc))
+        button('Prepare audio', prepare)
+        button('Import audio file', import_file)
+        button('Import sources', import_manifest)
+        button('Refresh catalog', refresh)
+        def manual_youtube():
+            url, ok = QInputDialog.getText(self, 'YouTube (manual)', 'Authorized downloadable video URL:',
+                text=str(app.get('youtube_audio_pinned_url') or ''))
+            if not ok or not url.strip():
+                return
+            if not _youtube_url_is_supported(url):
+                _GlassMessageDialog.warning(self, 'YouTube', 'Enter a valid YouTube video URL.')
+                return
+            if not _GlassMessageDialog.question(self, 'YouTube', 'Only use videos you have permission to download as audio. Continue?'):
+                return
+            dlg.accept()
+            self._queue_youtube_audio_theme(app, manual_url=url.strip())
+        button('YouTube (manual)', manual_youtube)
+        dlg.exec()
+
 
     def _confirm_with_candidate_queue(self, app, kind: str, dest_path: str, candidates: list, round_num: int=0):
         _rejected_key = {'icon': 'icon_rejected_hashes', 'name_logo': 'name_logo_rejected_hashes', 'background': 'background_rejected_hashes', 'tile_art': 'tile_art_rejected_hashes'}[kind]
