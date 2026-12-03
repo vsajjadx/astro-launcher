@@ -10,6 +10,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from astro_launch_tracking import ProcessHandoff, runtime_for_launch, running_image_pids, terminate_images
 from astro_music_catalog import MusicCatalog, title_key as _music_title_key, wav_duration as _music_wav_duration, https_url as _music_https_url
+from astro_artwork_catalog import ArtworkCatalog, KINDS as _ART_KINDS, title_key as _art_title_key, identity as _art_identity, api_json as _art_api_json
 try:
     sys.setswitchinterval(0.0005)
 except Exception:
@@ -2230,6 +2231,59 @@ MAX_ICON_WORKERS = 3
 TILE_CACHE_DIR = _managed_dir('tiles_cache')
 MAX_TILE_WORKERS = 4
 AUDIO_CACHE_DIR = _managed_dir('audio_themes_cache')
+_ARTWORK_CATALOG = None
+_ARTWORK_CATALOG_LOCK = threading.Lock()
+
+def _artwork_catalog():
+    global _ARTWORK_CATALOG
+    if _ARTWORK_CATALOG is None:
+        with _ARTWORK_CATALOG_LOCK:
+            if _ARTWORK_CATALOG is None:
+                _ARTWORK_CATALOG = ArtworkCatalog(
+                    _managed_dir('artwork_catalog'),
+                    {'icon': ICON_CACHE_DIR, 'name_logo': LOGO_CACHE_DIR, 'background': BG_CACHE_DIR},
+                    os.path.join(_managed_dir('music_catalog'), 'music-catalog.sqlite3'))
+    return _ARTWORK_CATALOG
+
+def _artwork_overrides(title, kind):
+    # The old override tables contain deliberate user choices. Restrict
+    # their normalized keys to their explicitly documented game identities.
+    key = _art_title_key(title)
+    exact = {'routine': 'Routine', 'nba 2k27': 'NBA 2K27',
+             'the thing remastered': 'The Thing: Remastered',
+             'resonance a plague tale legacy': 'Resonance: A Plague Tale Legacy'}
+    name = exact.get(key)
+    table = {'icon': _ICON_URL_OVERRIDES, 'name_logo': _LOGO_URL_OVERRIDES,
+             'background': _BG_URL_OVERRIDES}[kind]
+    return tuple(table.get(_normalize_title(name), ())) if name else ()
+
+def _artwork_igdb_query(body):
+    token = _igdb_ensure_token()
+    if not token:
+        return []
+    return _art_api_json('https://api.igdb.com/v4/games',
+        {'Client-ID': _igdb_client_id, 'Authorization': 'Bearer '+token,
+         'Accept': 'application/json'}, data=body.encode('utf-8'))
+
+def _artwork_native_icon(app):
+    exe = str(app.get('exe') or '')
+    # Do not mistake a shared emulator or bootstrapper icon for title art.
+    if app.get('emulator') or os.path.splitext(exe)[1].lower() != '.exe' or not os.path.isfile(exe):
+        return None
+    if os.path.basename(exe).lower() in ('gta-vi.exe','vi-engine.exe','eboot.exe','launcher.exe','shadps4.exe','kyty_emulator.exe'):
+        return None
+    raw = _win32_extract_icon_rgba(exe, 256, embedded_only=True)
+    if not raw:
+        return None
+    w, h, bgra = raw
+    img = QImage(bgra, w, h, w*4, QImage.Format.Format_ARGB32).copy()
+    from PyQt6.QtCore import QBuffer, QIODevice
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    if img.save(buf, 'PNG'):
+        return bytes(buf.data())
+    return None
+
 _MUSIC_CATALOG = None
 _MUSIC_CATALOG_LOCK = threading.Lock()
 
@@ -7288,7 +7342,7 @@ if os.name == 'nt':
     ctypes.windll.user32.ReleaseDC.restype = ctypes.c_int
     ctypes.windll.user32.ReleaseDC.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 
-def _win32_extract_icon_rgba(path: str, max_size: int):
+def _win32_extract_icon_rgba(path: str, max_size: int, embedded_only=False):
     """Runs on the icon-extract thread. Shell32/GDI32 only -- no Qt
     classes (QIcon/QPixmap/QImage) are touched here at all, so there's
     nothing for this thread to race with the UI thread's own pixmap
@@ -7299,11 +7353,22 @@ def _win32_extract_icon_rgba(path: str, max_size: int):
     thread can build the QImage directly from it with no conversion.
     """
     try:
-        shinfo = _SHFILEINFOW()
-        res = ctypes.windll.shell32.SHGetFileInfoW(path, 0, ctypes.byref(shinfo), ctypes.sizeof(shinfo), _SHGFI_ICON | _SHGFI_LARGEICON)
-        if not res or not shinfo.hIcon:
-            return None
-        hicon = shinfo.hIcon
+        if embedded_only:
+            hicon = wintypes.HICON()
+            resource_id = wintypes.UINT()
+            extract = ctypes.windll.user32.PrivateExtractIconsW
+            extract.argtypes = [wintypes.LPCWSTR, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.POINTER(wintypes.HICON), ctypes.POINTER(wintypes.UINT),
+                                wintypes.UINT, wintypes.UINT]
+            extract.restype = wintypes.UINT
+            if extract(path, 0, max_size, max_size, ctypes.byref(hicon), ctypes.byref(resource_id), 1, 0) != 1 or not hicon.value:
+                return None
+        else:
+            shinfo = _SHFILEINFOW()
+            res = ctypes.windll.shell32.SHGetFileInfoW(path, 0, ctypes.byref(shinfo), ctypes.sizeof(shinfo), _SHGFI_ICON | _SHGFI_LARGEICON)
+            if not res or not shinfo.hIcon:
+                return None
+            hicon = shinfo.hIcon
         try:
             iconinfo = _ICONINFO()
             if not ctypes.windll.user32.GetIconInfo(hicon, ctypes.byref(iconinfo)):
@@ -35224,15 +35289,13 @@ class PS5Launcher(QMainWindow):
         QTimer.singleShot(120, self._claim_launcher_input)
         QTimer.singleShot(300, self._claim_launcher_input)
         QTimer.singleShot(800, self._auto_confirm_game_titles)
+        # Local repair also works when automatic network downloads are disabled.
+        QTimer.singleShot(2500, self._auto_fill_missing_backgrounds)
         if self.data.get('settings', {}).get('auto_download_assets', DEFAULT_SETTINGS['auto_download_assets']):
-            QTimer.singleShot(6000, self._auto_fill_missing_backgrounds)
-            QTimer.singleShot(10000, self._auto_fill_missing_logos)
-            QTimer.singleShot(14000, self._auto_fill_missing_icons)
             QTimer.singleShot(18000, self._auto_fill_missing_tile_art)
         self._bg_retry_timer = QTimer(self)
         self._bg_retry_timer.timeout.connect(self._auto_fill_missing_backgrounds)
-        if self.data.get('settings', {}).get('auto_download_assets', DEFAULT_SETTINGS['auto_download_assets']):
-            self._bg_retry_timer.start(_BG_RETRY_INTERVAL_MS)
+        self._bg_retry_timer.start(15 * 60 * 1000)
         self._app_bg_rotate_timer = QTimer(self)
         self._app_bg_rotate_timer.timeout.connect(self._maybe_rotate_app_background)
         self._app_bg_rotate_timer.start(_APP_BG_ROTATE_CHECK_INTERVAL_MS)
@@ -38144,77 +38207,9 @@ class PS5Launcher(QMainWindow):
                 _IMAGE_DECODE_POOL.submit(_decode)
             self._set_name_logo_pixmap(QPixmap())
             return
-        dest_path = _logo_dest_path(item, name)
-        cached_pix = self._logo_pixmap_cache.get(dest_path)
-        if cached_pix is not None:
-            self._set_name_logo_pixmap(cached_pix)
-            return
-        if os.path.exists(dest_path) and dest_path not in self._logo_inflight:
-            self._logo_inflight.add(dest_path)
-            self_ref = weakref.ref(self)
-
-            def _decode():
-                try:
-                    img = _decode_image_any_format(dest_path)
-                    img = img if not img.isNull() else None
-                except Exception:
-                    img = None
-
-                def _apply():
-                    ref = self_ref()
-                    if ref is None:
-                        return
-                    ref._logo_inflight.discard(dest_path)
-                    if img is None:
-                        return
-                    pix = QPixmap.fromImage(img)
-                    if pix.isNull():
-                        return
-                    pix = ref._trim_transparent_margins(pix)
-                    ref._logo_pixmap_cache[dest_path] = pix
-                    cur = ref._current_selected_app
-                    cur_name = cur.get('name') or cur.get('title') or '' if cur else ''
-                    if cur_name == name:
-                        ref._set_name_logo_pixmap(pix)
-                    else:
-                        pass
-                _UI_INVOKER.invoke(_apply)
-            self._set_name_logo_pixmap(QPixmap())
-            _IMAGE_DECODE_POOL.submit(_decode)
-            return
         self._set_name_logo_pixmap(QPixmap())
-        if dest_path in self._logo_inflight:
-            return
-        self._logo_inflight.add(dest_path)
-        self_ref = weakref.ref(self)
-
-        def _worker():
-            try:
-                _excl = set(item.get('name_logo_rejected_hashes') or [])
-                result = _download_name_logo(name, dest_path, exclude_hashes=_excl)
-            except Exception as e:
-                result = ''
-
-            def _update():
-                ref = self_ref()
-                if ref is None:
-                    return
-                ref._logo_inflight.discard(dest_path)
-                if not result or not os.path.exists(result):
-                    return
-                pix = QPixmap(result)
-                if pix.isNull():
-                    return
-                pix = ref._trim_transparent_margins(pix)
-                ref._logo_pixmap_cache[dest_path] = pix
-                cur = ref._current_selected_app
-                cur_name = cur.get('name') or cur.get('title') or '' if cur else ''
-                if cur_name == name:
-                    ref._set_name_logo_pixmap(pix)
-                else:
-                    pass
-            _UI_INVOKER.invoke(_update)
-        threading.Thread(target=_worker, daemon=True).start()
+        # Missing artwork is repaired by the catalog worker, not by navigation.
+        # Missing artwork is repaired by the catalog worker, not by navigation.
 
     def _clear_right_panel(self):
         self._current_selected_app = None
@@ -40260,13 +40255,13 @@ class PS5Launcher(QMainWindow):
                 self._save_data()
                 self._post_edit()
         elif action == 'auto_background':
-            self._queue_auto_background_manual(app)
+            self._open_artwork_catalog(app, 'background')
         elif action == 'download_icon':
-            self._queue_auto_icon(app, force=True)
+            self._open_artwork_catalog(app, 'icon')
         elif action == 'download_tile_art':
             self._queue_auto_tile_art(app, force=True)
         elif action == 'download_name_logo':
-            self._queue_auto_logo(app, force=True)
+            self._open_artwork_catalog(app, 'name_logo')
         elif action == 'download_youtube_audio_theme':
             self._open_music_catalog(app)
         elif action == 'bg_from_store':
@@ -40678,6 +40673,10 @@ class PS5Launcher(QMainWindow):
         self._queue_auto_background_manual_impl(app)
 
     def _stop_all_downloads(self):
+        cancel = getattr(self, '_artwork_cancel', None)
+        if cancel is not None:
+            cancel.set()
+        self._artwork_pending = []
         self._icon_inflight.clear()
         if hasattr(self, '_tile_art_inflight'):
             self._tile_art_inflight.clear()
@@ -41003,113 +41002,301 @@ class PS5Launcher(QMainWindow):
         if hasattr(self, 'central') and hasattr(self.central, 'set_default_path'):
             self.central.set_default_path(img_path)
 
-    def _auto_fill_missing_backgrounds(self):
-        _manual_priority_watchdog_reset_if_stuck()
-        for app in self.data.get('apps', []):
-            self._queue_auto_background(app, force=False)
-
-    def _auto_fill_missing_logos(self):
-        pending = []
-        for app in self.data.get('apps', []):
-            title = (app.get('title') or app.get('name') or '').strip()
-            if not title:
-                continue
-            dest_path = _logo_dest_path(app, title)
-            if os.path.exists(dest_path):
-                continue
-            if dest_path in self._logo_inflight:
-                continue
-            self._logo_inflight.add(dest_path)
-            pending.append((title, dest_path))
-        if not pending:
+    def _schedule_artwork_catalog(self, apps=None, kinds=_ART_KINDS, manual=False,
+                                  refresh=False, refresh_links=False):
+        if getattr(self, '_shutting_down', False):
             return
+        if not manual and getattr(self, '_game_running', False):
+            return
+        if getattr(self, '_artwork_busy', False):
+            if manual or apps is not None:
+                pending = self.__dict__.setdefault('_artwork_pending', [])
+                request = (apps, tuple(kinds), manual, refresh, refresh_links)
+                if request not in pending and len(pending) < 20:
+                    if manual:
+                        pending.insert(0, request)
+                        self._show_slide_toast('Artwork Catalog', 'Request queued.', hold_ms=2500)
+                    else:
+                        pending.append(request)
+            return
+        if not hasattr(self, '_logo_inflight'):
+            QTimer.singleShot(500, lambda: self._schedule_artwork_catalog(apps, kinds, manual, refresh, refresh_links))
+            return
+        self._artwork_busy = True
+        cancel = threading.Event()
+        self._artwork_cancel = cancel
+        auto_network = bool(self.data.get('settings', {}).get('auto_download_assets', True))
+        network = manual or auto_network
+        snapshots = [(app, copy.deepcopy(app)) for app in list(self.data.get('apps', []) if apps is None else apps)
+                     if str(app.get('title') or app.get('name') or '').strip()]
         self_ref = weakref.ref(self)
-        dp_to_title = {dp: title for title, dp in pending}
+        # Snapshot provider credentials only in memory. Never save them in
+        # the catalog or include them in logs.
+        sgdb_key = _steamgriddb_api_key
+        igdb_query = _artwork_igdb_query if _igdb_client_id and _igdb_client_secret else None
+        if manual:
+            self._show_slide_toast('Artwork Catalog', 'Preparing images…', hold_ms=2500)
 
-        def _bulk_worker():
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_LOGO_WORKERS, len(pending))) as pool:
-                futs = {pool.submit(_download_name_logo, name, dp): dp for name, dp in pending}
-                for fut in concurrent.futures.as_completed(futs):
-                    dp = futs[fut]
-                    try:
-                        result = fut.result()
-                    except Exception:
-                        result = ''
+        def still_current(ref, app, snapshot, kind):
+            return (not cancel.is_set() and not getattr(ref, '_shutting_down', False)
+                    and any(a is app for a in ref.data.get('apps', []))
+                    and _art_identity(app) == _art_identity(snapshot)
+                    and _art_title_key(app.get('title') or app.get('name')) == _art_title_key(snapshot.get('title') or snapshot.get('name'))
+                    and str(app.get(kind) or '') == str(snapshot.get(kind) or '')
+                    and (kind != 'background' or id(app) not in getattr(ref, '_bg_dl_active', {}))
+                    and list(app.get(kind+'_rejected_hashes') or []) == list(snapshot.get(kind+'_rejected_hashes') or []))
 
-                    def _ui_cleanup(dp=dp, result=result):
-                        ref = self_ref()
-                        if ref is None:
-                            return
-                        ref._logo_inflight.discard(dp)
-                        if not result or not os.path.exists(result):
-                            return
-                        cur = ref._current_selected_app
-                        cur_name = cur.get('name') or cur.get('title') or '' if cur else ''
-                        if cur_name != dp_to_title.get(dp, ''):
-                            return
-                        pix = ref._logo_pixmap_cache.get(dp)
-                        if pix is None:
-                            pix = QPixmap(result)
-                            if pix.isNull():
-                                return
-                            pix = ref._trim_transparent_margins(pix)
-                            ref._logo_pixmap_cache[dp] = pix
-                        ref._set_name_logo_pixmap(pix)
-                    _UI_INVOKER.invoke(_ui_cleanup)
-        threading.Thread(target=_bulk_worker, daemon=True).start()
+        def apply(rows):
+            ref = self_ref()
+            if ref is None or cancel.is_set() or getattr(ref, '_shutting_down', False):
+                return
+            changed = False
+            for app, snapshot, kind, candidates in rows:
+                if not candidates or not still_current(ref, app, snapshot, kind):
+                    continue
+                chosen = ref._choose_catalog_artwork(app, kind, candidates) if manual else (
+                    candidates[0] if len(candidates)==1 else None)
+                if not chosen or not still_current(ref, app, snapshot, kind):
+                    continue
+                try:
+                    path = chosen['path']
+                    stat = os.stat(path)
+                    if stat.st_size != chosen['size'] or stat.st_mtime_ns != chosen['mtime_ns']:
+                        continue
+                    if str(app.get(kind) or '') == path:
+                        continue
+                    app[kind] = path
+                    if kind == 'name_logo':
+                        ref._logo_pixmap_cache.pop(path, None)
+                    else:
+                        _evict_cached_art(path)
+                        if kind == 'background':
+                            _evict_cached_bg_pixmap(path)
+                    changed = True
+                except (OSError, KeyError):
+                    continue
+            if changed:
+                ref._save_data()
+                if not getattr(ref, '_game_running', False):
+                    ref._post_edit()
+                    selected = getattr(ref, '_current_selected_app', None)
+                    if selected:
+                        ref._update_info_panel()
 
-    def _auto_fill_missing_icons(self):
-        # The scan below calls _icon_quality_is_acceptable(), which decodes
-        # the image and runs a sharpness measurement per app -- for a large
-        # library this is real CPU work and used to run synchronously on
-        # the UI thread (visible as a multi-second freeze ~14s after
-        # startup). Do the whole scan on a worker thread instead; only the
-        # small pieces that touch self.data / self._icon_inflight / disk
-        # writes are marshalled back to the UI thread.
-        self_ref = weakref.ref(self)
-
-        def _scan_worker():
+        def complete(stats, error, found_count):
             ref = self_ref()
             if ref is None:
                 return
-            pending = []
-            found_existing = []
-            for app in ref.data.get('apps', []):
-                title = (app.get('title') or app.get('name') or '').strip()
-                if not title:
-                    continue
-                manual_icon = (app.get('icon') or '').strip()
-                dest_path = _icon_dest_path(app, title)
-                if manual_icon and manual_icon != dest_path and _icon_quality_is_acceptable(manual_icon):
-                    continue
-                if os.path.exists(dest_path) and _bg_file_matches_title(dest_path, title) and _icon_quality_is_acceptable(dest_path):
-                    _existing_img = QImage(dest_path)
-                    if not _existing_img.isNull() and _is_valid_game_icon(_existing_img):
-                        if app.get('icon') != dest_path:
-                            found_existing.append((app, dest_path))
-                        continue
-                if dest_path in ref._icon_inflight:
-                    continue
-                pending.append((app, title, dest_path))
+            ref._artwork_busy = False
+            if getattr(ref, '_shutting_down', False):
+                return
+            if not cancel.is_set() and manual:
+                if error:
+                    ref._show_slide_toast('Artwork Catalog', error, hold_ms=5000)
+                elif refresh_links:
+                    ref._show_slide_toast('Artwork Catalog', f"{stats.get('links',0):,} source links indexed.", hold_ms=3500)
+                elif not found_count:
+                    ref._show_slide_toast('Artwork Catalog', 'No matching verified image. Import a file or source manifest.', hold_ms=5000)
+            pending = ref.__dict__.setdefault('_artwork_pending', [])
+            if pending:
+                request = pending.pop(0)
+                QTimer.singleShot(0, lambda req=request: ref._schedule_artwork_catalog(*req))
 
-            def _apply_scan():
-                ref2 = self_ref()
-                if ref2 is None:
+        def worker():
+            stats, error, count = {}, '', 0
+            try:
+                catalog = _artwork_catalog()
+                catalog.forget_missing()
+                missing = []
+                recovered = []
+                # First restore existing files for the entire library. No
+                # network, image search, or full-image decode on the UI thread.
+                if not refresh_links:
+                    for app, snap in snapshots:
+                        if cancel.is_set():
+                            break
+                        for kind in kinds:
+                            try:
+                                row = catalog.local(snap, kind)
+                                if row and not manual:
+                                    recovered.append((app,snap,kind,[row]))
+                                else:
+                                    missing.append((app,snap,kind))
+                            except Exception as exc:
+                                error = f'{type(exc).__name__}: {exc}'[:240]
+                    if recovered:
+                        count += len(recovered)
+                        _UI_INVOKER.invoke(lambda rows=recovered: apply(rows))
+                # Then prepare missing images with at most two concurrent
+                # jobs, one per game. Persist each result immediately.
+                def prepare_game(entry):
+                    app,snap,fields = entry
+                    rows=[]
+                    for kind in fields:
+                        if cancel.is_set():
+                            break
+                        try:
+                            result=catalog.prepare(snap,kind,_artwork_overrides(snap.get('title') or snap.get('name'),kind),
+                                sgdb_key,igdb_query,_artwork_native_icon,manual=manual,
+                                refresh=refresh,allow_network=network)
+                            if result:
+                                rows.append((app,snap,kind,result))
+                        except Exception as exc:
+                            try:
+                                with open(_asset_search_log_path(),'a',encoding='utf-8') as log:
+                                    log.write(f"Artwork catalog {kind}: {type(exc).__name__}: {exc}\n")
+                            except OSError:
+                                pass
+                    return rows
+                grouped={}
+                for app,snap,kind in missing:
+                    grouped.setdefault(id(app),(app,snap,[]))[2].append(kind)
+                if grouped and not cancel.is_set():
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        futures=[pool.submit(prepare_game,entry) for entry in grouped.values()]
+                        for future in concurrent.futures.as_completed(futures):
+                            if cancel.is_set():
+                                for f in futures:
+                                    f.cancel()
+                                break
+                            rows=future.result()
+                            if rows:
+                                count+=len(rows)
+                                _UI_INVOKER.invoke(lambda rows=rows: apply(rows))
+                if refresh_links and network:
+                    for app,snap in snapshots:
+                        if cancel.is_set():
+                            break
+                        title=snap.get('title') or snap.get('name')
+                        for kind in _ART_KINDS:
+                            if cancel.is_set():
+                                break
+                            catalog.discover(snap,kind,_artwork_overrides(title,kind),sgdb_key,igdb_query,force=False)
+                elif network and not manual and not cancel.is_set():
+                    # Small, bounded metadata refresh batches reuse the
+                    # existing provider IDs for a week. Cached artwork
+                    # is already published before these requests start.
+                    catalog.refresh_library_links([snap for _,snap in snapshots],_artwork_overrides,
+                                                  sgdb_key,igdb_query,cancel.is_set)
+                stats=catalog.stats()
+            except Exception as exc:
+                error=f'{type(exc).__name__}: {exc}'[:350]
+            finally:
+                _UI_INVOKER.invoke(lambda: complete(stats,error,count))
+        threading.Thread(target=worker,daemon=True,name='GameArtworkCatalog').start()
+
+    def _choose_catalog_artwork(self, app, kind, candidates):
+        # Preview immutable candidates. Cancel/reject never replaces the
+        # user's current file and never launches another unbounded search.
+        dlg=QDialog(self)
+        dlg.setWindowTitle('Choose '+{'icon':'Icon','name_logo':'Name Logo','background':'Background'}[kind])
+        dlg.resize(760,560)
+        layout=QVBoxLayout(dlg)
+        label=QLabel(dlg)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        preview=QLabel(dlg)
+        preview.setMinimumSize(420,300)
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setStyleSheet('background:#151923;border-radius:8px;')
+        layout.addWidget(preview,1)
+        actions=QHBoxLayout()
+        layout.addLayout(actions)
+        index=[0]
+        selected=[None]
+        def show():
+            row=candidates[index[0]]
+            label.setText(f"{index[0]+1}/{len(candidates)} • {row['provider']} • {row['width']} × {row['height']}")
+            pix=QPixmap(row['path'])
+            preview.setPixmap(pix.scaled(700,420,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+            use.setEnabled(not pix.isNull())
+        def step(delta):
+            index[0]=(index[0]+delta)%len(candidates)
+            show()
+        def accept():
+            selected[0]=candidates[index[0]]
+            dlg.accept()
+        for caption,callback in (('Previous',lambda:step(-1)),('Next',lambda:step(1))):
+            button=QPushButton(caption,dlg);button.clicked.connect(callback);actions.addWidget(button)
+        use=QPushButton('Use image',dlg);use.clicked.connect(accept);actions.addWidget(use)
+        close=QPushButton('Cancel',dlg);close.clicked.connect(dlg.reject);actions.addWidget(close)
+        show()
+        return selected[0] if dlg.exec()==QDialog.DialogCode.Accepted else None
+
+    def _open_artwork_catalog(self, app, kind):
+        from PyQt6.QtWidgets import QTextBrowser
+        title=str(app.get('title') or app.get('name') or '').strip()
+        if not title:return
+        try:
+            catalog=_artwork_catalog()
+            stats=catalog.stats()
+            sources=catalog.sources(title,kind)
+        except Exception as exc:
+            _GlassMessageDialog.warning(self,'Artwork Catalog',str(exc))
+            return
+        dlg=QDialog(self)
+        dlg.setWindowTitle('Artwork Catalog')
+        dlg.resize(760,500)
+        layout=QVBoxLayout(dlg)
+        browser=QTextBrowser(dlg)
+        browser.setOpenExternalLinks(True)
+        esc=html_lib.escape
+        sections=[f'<h2>{esc(title)}</h2><p>{esc(kind)} • {stats["identities"]:,} game identities; '
+                  f'{stats["links"]:,} source candidates; {stats["files"]:,} indexed local images.</p>',
+                  '<p>Existing selections are kept. Publisher artwork is preferred; community artwork is labelled. '
+                  'The game identity index is shared with the music catalog. '
+                  '<a href="https://ostdb.net">Data from OSTDB (ostdb.net)</a>, non-commercial, CC BY-NC-SA 4.0.</p>']
+        current=str(app.get(kind) or '')
+        if current:
+            sections.append('<p>Current selection: '+esc(os.path.basename(current))+'</p>')
+        for source in sources[:20]:
+            url=source['url']
+            sections.append(f'<p><b>{esc(source["provider"])}</b> — <a href="{esc(url,quote=True)}">image source</a></p>')
+        browser.setHtml(''.join(sections))
+        layout.addWidget(browser)
+        actions=QVBoxLayout()
+        layout.addLayout(actions)
+        def button(label,fn):
+            b=QPushButton(label,dlg)
+            b.clicked.connect(fn)
+            actions.addWidget(b)
+        def choose(refresh=False):
+            dlg.accept()
+            self._schedule_artwork_catalog([app],(kind,),manual=True,refresh=refresh)
+        def import_file():
+            dlg.accept()
+            self._game_edit(app,{'icon':'change_icon','name_logo':'change_name_logo','background':'change_background'}[kind])
+        def import_sources():
+            path,_=QFileDialog.getOpenFileName(self,'Import authorized artwork sources','','JSON manifest (*.json)')
+            if not path:return
+            try:
+                if os.path.getsize(path)>4*1024*1024:
+                    raise ValueError('Manifest too large')
+                if not _GlassMessageDialog.question(self,'Artwork Sources','Import only images you are allowed to download and use. Continue?'):
                     return
-                if found_existing:
-                    for app, dest_path in found_existing:
-                        app['icon'] = dest_path
-                    ref2._save_data()
-                still_pending = []
-                for app, title, dest_path in pending:
-                    if dest_path in ref2._icon_inflight:
-                        continue
-                    ref2._icon_inflight.add(dest_path)
-                    still_pending.append((app, title, dest_path))
-                if still_pending:
-                    ref2._start_icon_bulk_download(still_pending)
-            _UI_INVOKER.invoke(_apply_scan)
-        threading.Thread(target=_scan_worker, daemon=True, name='IconAutoScan').start()
+                with open(path,'r',encoding='utf-8-sig') as file:
+                    catalog.import_manifest(json.load(file))
+                choose(True)
+            except Exception as exc:
+                _GlassMessageDialog.warning(self,'Artwork Catalog',str(exc))
+        def refresh_library():
+            dlg.accept()
+            self._schedule_artwork_catalog(manual=True,refresh_links=True)
+        button('Choose cached / prepare image',lambda:choose(False))
+        button('Refresh sources and show alternatives',lambda:choose(True))
+        button('Import local image',import_file)
+        button('Import source manifest',import_sources)
+        button('Refresh source index for library',refresh_library)
+        dlg.exec()
+
+    def _auto_fill_missing_backgrounds(self):
+        self._schedule_artwork_catalog()
+
+    def _auto_fill_missing_logos(self):
+        self._schedule_artwork_catalog()
+
+    def _auto_fill_missing_icons(self):
+        self._schedule_artwork_catalog()
 
     def _start_icon_bulk_download(self, pending):
         self_ref = weakref.ref(self)
@@ -42307,29 +42494,9 @@ class PS5Launcher(QMainWindow):
         self._confirm_downloaded_asset(app, 'background', dest_path)
 
     def _queue_auto_background(self, app, force=False):
-        title = (app.get('title') or '').strip()
-        if not title:
-            return
-        if id(app) in self._bg_dl_active:
-            return
-        if app in self._bg_dl_queue:
-            return
-        if not force and hasattr(self, '_bg_next_ok_at'):
-            ready_at = self._bg_next_ok_at.get(id(app), 0)
-            if ready_at and time.time() < ready_at:
-                return
-        if not force:
-            bg = app.get('background') or ''
-            # A background that already matches this game's title is kept
-            # as-is, no matter how old it is -- artwork is only replaced by
-            # an explicit user action (right-click / choose art / launch
-            # title changed), never automatically after some number of days.
-            if bg and _bg_file_matches_title(bg, title):
-                return
-            elif bg and os.path.exists(bg):
-                pass
-        self._bg_dl_queue.append(app)
-        self._process_bg_queue()
+        # Game additions/renames request one catalog repair. They never
+        # overwrite an existing selected image just because a title changed.
+        self._schedule_artwork_catalog([app])
 
     def _queue_auto_background_manual(self, app):
         try:
@@ -42504,6 +42671,16 @@ class PS5Launcher(QMainWindow):
                 self._bg_manual_retry_count = {}
             attempt = self._bg_manual_retry_count.get(id(app), 0) + 1
             self._bg_manual_retry_count[id(app)] = attempt
+            if attempt >= 3:
+                self._bg_confirm_pending.discard(id(app))
+                self._bg_manual_retry_count.pop(id(app), None)
+                _manual_priority_end()
+                self._hide_asset_spinner(self._bg_spinners.pop(id(app), None))
+                dest = _bg_dest_path(app, title)
+                _restore_asset_backup(dest)
+                _discard_asset_backup(dest)
+                self._show_slide_toast('Background unavailable', 'Store source could not be reached. Existing artwork kept.', hold_ms=5000)
+                return
             _manual_priority_end()
             if hasattr(self, '_tray') and attempt % 5 == 1:
                 self._tray.showMessage('Game Station', f"“{title}”: still searching for a background image, won't stop until found...", QSystemTrayIcon.MessageIcon.Information, 2500)
@@ -44833,7 +45010,7 @@ class PS5Launcher(QMainWindow):
         if hasattr(self, '_bg_retry_timer'):
             if auto_assets:
                 if not self._bg_retry_timer.isActive():
-                    self._bg_retry_timer.start(_BG_RETRY_INTERVAL_MS)
+                    self._bg_retry_timer.start(15 * 60 * 1000)
                 QTimer.singleShot(0, self._auto_fill_missing_backgrounds)
             else:
                 self._bg_retry_timer.stop()
